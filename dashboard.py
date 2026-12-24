@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 
+import altair as alt
 import streamlit as st
 
 import data_fetch
@@ -78,7 +79,13 @@ def afficher():
             stop, cible, montant = risk_plan.plan(sens, dernier, atr, capital, risque_pct)
             decimales = 5 if actif == "EURUSD" else 2
             st.metric("Dernier prix", f"{dernier:.{decimales}f}")
-            st.line_chart(df["close"].tail(24).reset_index(drop=True), height=180)
+            barres = df["close"].tail(24).reset_index(drop=True).rename("prix").reset_index()
+            courbe = alt.Chart(barres).mark_line().encode(
+                x=alt.X("index:Q", title=None),
+                y=alt.Y("prix:Q", title=None, scale=alt.Scale(zero=False),
+                        axis=alt.Axis(format=f".{4 if actif == 'EURUSD' else 0}f")),
+            ).properties(height=180)
+            st.altair_chart(courbe, width="stretch")
             st.write(f"Signal : **{sens}** ({force})")
             if stop is not None:
                 st.write(f"Stop {stop:.{decimales}f}, objectif {cible:.{decimales}f}")
