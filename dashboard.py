@@ -1,105 +1,109 @@
-from datetime import datetime, timezone
-
-import altair as alt
+"""Score de biais journalier (-100 à +100) à partir de facteurs gratuits Yahoo."""
+import numpy as np
+import pandas as pd
 import streamlit as st
+import yfinance as yf
 
-import data_fetch
-import event_signal
-import macro_context
-import risk_plan
+ACTIFS = {"XAUUSD": "GC=F", "BTCUSD": "BTC-USD", "EURUSD": "EURUSD=X"}
+EXTERNES = {"Dollar": "DX-Y.NYB", "Taux US 10 ans": "^TNX", "Actions US": "ES=F"}
+# (poids, sens) : -1 = une hausse du facteur pèse sur l'actif. Choix arbitraires.
+POIDS = {
+    "XAUUSD": {"Dollar": (35, -1), "Taux US 10 ans": (25, -1), "Actions US": (10, -1),
+               "Tendance 20 j": (15, 1), "Élan 5 j": (15, 1)},
+    "BTCUSD": {"Dollar": (25, -1), "Taux US 10 ans": (15, -1), "Actions US": (30, 1),
+               "Tendance 20 j": (15, 1), "Élan 5 j": (15, 1)},
+    # Pas de facteur Dollar pour EURUSD : l'indice dollar est surtout fait d'euro.
+    "EURUSD": {"Taux US 10 ans": (40, -1), "Actions US": (20, 1),
+               "Tendance 20 j": (20, 1), "Élan 5 j": (20, 1)},
+}
+SEUIL = 25
 
-prix = st.cache_data(ttl=900, show_spinner=False)(data_fetch.prix)
-macro = st.cache_data(ttl=3600, show_spinner=False)(macro_context.scores)
-calendrier = st.cache_data(ttl=3600, show_spinner=False)(event_signal.calendrier)
+
+@st.cache_data(ttl=900, show_spinner=False)
+def journalier(symbole):
+    df = yf.Ticker(symbole).history(period="2y", interval="1d")
+    df = df.dropna(subset=["Close"])
+    if len(df) < 60:
+        raise ValueError(f"Historique insuffisant pour {symbole}")
+    df.index = pd.to_datetime(df.index.date)
+    return df
 
 
-def saisie():
-    st.sidebar.header("Publication américaine")
-    st.sidebar.caption("Recopiez les chiffres du calendrier, tous dans la même unité.")
-    actuel = st.sidebar.number_input("Chiffre réel (actual)", value=None, format="%.3f")
-    consensus = st.sidebar.number_input("Consensus (forecast)", value=None, format="%.3f")
-    texte = st.sidebar.text_input("10 dernières surprises, séparées par ;")
-    inverser = st.sidebar.checkbox("Un chiffre plus haut affaiblit le dollar (chômage)")
-    try:
-        surprises = [float(x.replace(",", ".")) for x in texte.split(";") if x.strip()]
-    except ValueError:
-        st.sidebar.error("Saisissez seulement des nombres séparés par ;")
-        surprises = []
-    if surprises and len(surprises) != 10:
-        st.sidebar.warning(f"{len(surprises)} surprises saisies, il en faut 10.")
-    capital = st.sidebar.number_input("Capital", min_value=0.0, value=1000.0)
-    risque = st.sidebar.slider("Risque par trade (%)", 0.1, 1.0, 1.0, 0.1)
-    return (actuel, consensus, surprises, inverser), capital, risque
+def elan(close):
+    """+1, 0 ou -1 : variation sur 5 jours comparée à la variation habituelle."""
+    r = close.pct_change()
+    seuil = 0.5 * r.rolling(60).std() * np.sqrt(5)
+    v = close.pct_change(5)
+    return (v > seuil).astype(int) - (v < -seuil).astype(int)
+
+
+def calculer(actif):
+    prix = journalier(ACTIFS[actif])
+    c = prix["Close"]
+    signaux, absents = {}, []
+    for nom, (poids, sens) in POIDS[actif].items():
+        try:
+            if nom == "Tendance 20 j":
+                s = np.sign(c - c.rolling(20).mean())
+            elif nom == "Élan 5 j":
+                s = elan(c)
+            else:
+                s = elan(journalier(EXTERNES[nom])["Close"]).reindex(c.index, method="ffill")
+            signaux[nom] = s.fillna(0) * sens * poids
+        except Exception:
+            absents.append(nom)
+    table = pd.DataFrame(signaux, index=c.index)
+    return prix, table, absents
+
+
+def volatilite(prix):
+    h, b, p = prix["High"], prix["Low"], prix["Close"].shift()
+    tr = pd.concat([h - b, (h - p).abs(), (b - p).abs()], axis=1).max(axis=1)
+    atr = tr.rolling(14).mean().dropna()
+    ratio = atr.iloc[-1] / atr.tail(90).median()
+    return "calme" if ratio < 0.8 else "élevée" if ratio > 1.25 else "normale"
+
+
+def test_passe(close, score):
+    """Score du jour J, mouvement de J+1 à J+2 (un jour de délai, pour ne pas tricher)."""
+    futur = (close.shift(-2) / close.shift(-1) - 1).iloc[60:]
+    s = score.iloc[60:]
+    valides = (s.abs() >= SEUIL) & futur.notna() & (futur != 0)
+    n = int(valides.sum())
+    reussite = float((np.sign(s[valides]) == np.sign(futur[valides])).mean()) if n else None
+    hausses = float((futur.dropna() > 0).mean())
+    return n, reussite, hausses
 
 
 def afficher():
-    st.set_page_config(page_title="Analyse fondamentale", layout="wide")
-    st.title("Or, bitcoin et euro-dollar")
-    st.warning("Outil éducatif — ne constitue pas un conseil en investissement. Les "
-               "performances passées ne préjugent pas des performances futures.")
-    donnees, capital, risque_pct = saisie()
-    maintenant = datetime.now(timezone.utc)
-    st.write(f"{maintenant:%d/%m/%Y %H:%M} UTC, "
-             f"{maintenant.astimezone(event_signal.NY):%H:%M} à New York")
-
-    evenements, suivant, bloque = None, None, False
-    try:
-        evenements = calendrier()
-        suivant = event_signal.prochain(evenements, maintenant)
-        bloque = event_signal.zone_interdite(evenements, maintenant)
-        st.info(f"Prochain événement : {suivant['nom']}, {suivant['heure_et']}" if suivant
-                else "Aucun autre événement à fort impact dans le calendrier de la semaine.")
-    except Exception:
-        st.error("Calendrier indisponible : la règle des ±15 min ne peut pas être vérifiée.")
-    if bloque:
-        st.error("Événement à fort impact à moins de 15 min : aucun signal.")
-
-    scores = {}
-    try:
-        with st.spinner("Contexte macro en cours"):
-            scores, nb_erreurs = macro()
-        if nb_erreurs:
-            st.warning(f"Contexte macro partiel : {nb_erreurs} source(s) en erreur.")
-    except Exception as e:
-        st.error(f"Contexte macro indisponible ({type(e).__name__}).")
-
-    sens, force, z = event_signal.signal(*donnees)
-    if bloque:
-        sens, force = "NEUTRE", "faible"
-
-    for colonne, actif in zip(st.columns(3), data_fetch.SYMBOLES):
+    st.header("Biais du jour")
+    st.caption("Score de -100 (baissier) à +100 (haussier). Les poids sont choisis à la "
+               "main : ce score n'est pas une probabilité de gain.")
+    for colonne, actif in zip(st.columns(3), ACTIFS):
         with colonne:
             st.subheader(actif)
             try:
-                df, source = prix(actif)
+                prix, table, absents = calculer(actif)
+                score = table.sum(axis=1)
+                v = int(score.iloc[-1])
+                mot = "Haussier" if v >= SEUIL else "Baissier" if v <= -SEUIL else "Neutre"
+                couleur = "green" if v >= SEUIL else "red" if v <= -SEUIL else "gray"
+                st.markdown(f"## :{couleur}[{mot} {v:+d}]")
+                st.progress((v + 100) / 200)
+                lignes = table.iloc[-1].sort_values(key=abs, ascending=False)
+                st.dataframe(pd.DataFrame({
+                    "Facteur": lignes.index,
+                    "Poids": [POIDS[actif][n][0] for n in lignes.index],
+                    "Points": lignes.astype(int).values,
+                }), hide_index=True)
+                if absents:
+                    st.warning("Indisponible : " + ", ".join(absents))
+                st.write(f"Volatilité : **{volatilite(prix)}**")
+                n, reussite, hausses = test_passe(prix["Close"], score)
+                if n:
+                    st.write(f"Test sur 2 ans : **{n}** cas valides, **{reussite:.0%}** de "
+                             "réussite le jour suivant.")
+                    st.caption(f"Repère : le prix a monté {hausses:.0%} des jours. Sans frais "
+                               "ni spread.")
             except Exception as e:
-                st.error(str(e))
-                continue
-            dernier, atr = float(df["close"].iloc[-1]), data_fetch.atr(df)
-            stop, cible, montant = risk_plan.plan(sens, dernier, atr, capital, risque_pct)
-            decimales = 5 if actif == "EURUSD" else 2
-            st.metric("Dernier prix", f"{dernier:.{decimales}f}")
-            barres = df["close"].tail(24).reset_index(drop=True).rename("prix").reset_index()
-            courbe = alt.Chart(barres).mark_line().encode(
-                x=alt.X("index:Q", title=None),
-                y=alt.Y("prix:Q", title=None, scale=alt.Scale(zero=False),
-                        axis=alt.Axis(format=f".{4 if actif == 'EURUSD' else 0}f")),
-            ).properties(height=180)
-            st.altair_chart(courbe, width="stretch")
-            st.write(f"Signal : **{sens}** ({force})")
-            if stop is not None:
-                st.write(f"Stop {stop:.{decimales}f}, objectif {cible:.{decimales}f}")
-            st.write(f"ATR(14) : {atr:.{decimales}f}")
-            score = scores.get(actif)
-            st.write(f"Score macro : {score if score is not None else 'indisponible'}")
-            st.write(f"Risque maximal : {montant:.2f}")
-            st.caption(f"Source : {source}. Dernière barre : {df.index[-1]}")
-            with st.expander("Données au format du schéma"):
-                st.json({"actif": actif, "prix_dernier": dernier, "atr_14": atr,
-                         "score_macro": score, "signal_event": sens, "force_signal": force,
-                         "stop_suggere": stop, "target_suggere": cible,
-                         "timestamp_utc": maintenant.isoformat(timespec="seconds"),
-                         "prochain_event": suivant})
-    if z is not None:
-        st.caption(f"z = {z:.2f}. Signal non validé par un backtest ; BTC traité comme "
-                   "anti-dollar par hypothèse simplificatrice.")
+                st.error(f"Biais indisponible ({type(e).__name__}).")
